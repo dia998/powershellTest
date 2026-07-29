@@ -1,0 +1,216 @@
+<#
+.SYNOPSIS
+    Web 路径扫描器 - 轻量版
+    
+.DESCRIPTION
+    扫描指定IP地址的Web服务器，检查自定义路径是否存在
+    
+.PARAMETER Target
+    目标IP地址或域名
+    
+.PARAMETER Port
+    端口号 (默认: 80)
+    
+.PARAMETER PathList
+    自定义路径列表文件 (每行一个路径)
+    
+.PARAMETER UseSSL
+    使用HTTPS协议
+    
+.PARAMETER Timeout
+    请求超时时间(秒)
+    
+.EXAMPLE
+    .\Simple-WebPathScan.ps1 -Target "192.168.1.100"
+    
+.EXAMPLE
+    .\Simple-WebPathScan.ps1 -Target "example.com" -Port 8080 -PathList "paths.txt"
+    
+.EXAMPLE
+    .\Simple-WebPathScan.ps1 -Target "192.168.1.100" -UseSSL
+    .\scan.ps1 -Target "example.com" -Port 8443 -UseSSL -PathList "paths.txt"
+#>
+
+param(
+    [Parameter(Mandatory=$true)]
+    [string]$Target,
+    
+    [int]$Port = 80,
+    
+    [string]$PathList,
+    
+    [switch]$UseSSL,
+    
+    [int]$Timeout = 3
+)
+
+# 免责声明
+Write-Host "`n=== Web 路径扫描器 ===" -ForegroundColor Cyan
+Write-Host "仅限授权测试使用" -ForegroundColor Yellow
+Write-Host "`n"
+
+# 默认路径列表
+$defaultPaths = @(
+    "/",
+    "/admin",
+    "/login",
+    "/admin/login",
+    "/wp-admin",
+    "/wp-login.php",
+    "/administrator",
+    "/backup",
+    "/config.php",
+    "/web.config",
+    "/robots.txt",
+    "/sitemap.xml",
+    "/.git/config",
+    "/.env",
+    "/api",
+    "/test",
+    "/phpinfo.php",
+    "/server-status",
+    "/uploads",
+    "/images"
+)
+
+# 加载自定义路径列表
+if ($PathList -and (Test-Path $PathList)) {
+    Write-Host "加载自定义路径列表: $PathList" -ForegroundColor Gray
+    $customPaths = Get-Content $PathList
+    $scanPaths = $customPaths
+} else {
+    Write-Host "使用默认路径列表" -ForegroundColor Gray
+    $scanPaths = $defaultPaths
+}
+
+# 构建基础URL
+$protocol = if ($UseSSL) { "https" } else { "http" }
+$baseUrl = "${protocol}://${Target}:${Port}"
+
+Write-Host "`n扫描目标: $baseUrl" -ForegroundColor Yellow
+Write-Host "待测路径: $($scanPaths.Count) 个" -ForegroundColor Gray
+Write-Host "开始时间: $(Get-Date -Format 'HH:mm:ss')" -ForegroundColor Gray
+Write-Host "-" * 50 -ForegroundColor DarkGray
+
+# 测试基础连接
+try {
+    $testUri = "${baseUrl}/"
+    $testRequest = [System.Net.WebRequest]::Create($testUri)
+    $testRequest.Timeout = $Timeout * 1000
+    $testRequest.Method = "HEAD"
+    
+    $testResponse = $testRequest.GetResponse()
+    $serverHeader = $testResponse.Headers["Server"]
+    $testResponse.Close()
+    
+    Write-Host "[+] 连接成功" -ForegroundColor Green
+    if ($serverHeader) {
+        Write-Host "[+] 服务器: $serverHeader" -ForegroundColor Gray
+    }
+} catch {
+    Write-Host "[!] 连接失败: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "继续扫描..." -ForegroundColor Yellow
+}
+
+Write-Host "`n开始扫描..." -ForegroundColor Cyan
+
+# 扫描函数
+function Test-Path {
+    param($url)
+    
+    try {
+        $request = [System.Net.WebRequest]::Create($url)
+        $request.Timeout = $Timeout * 1000
+        $request.Method = "HEAD"
+        $request.UserAgent = "Mozilla/5.0"
+        
+        $response = $request.GetResponse()
+        $statusCode = [int]$response.StatusCode
+        $contentLength = $response.ContentLength
+        $response.Close()
+        
+        return @{
+            StatusCode = $statusCode
+            ContentLength = $contentLength
+            Success = $true
+        }
+    } catch [System.Net.WebException] {
+        $webEx = $_.Exception
+        if ($webEx.Response) {
+            $statusCode = [int]([System.Net.HttpWebResponse]$webEx.Response).StatusCode
+            return @{
+                StatusCode = $statusCode
+                ContentLength = 0
+                Success = $true
+            }
+        }
+        return @{
+            StatusCode = 0
+            ContentLength = 0
+            Success = $false
+        }
+    } catch {
+        return @{
+            StatusCode = 0
+            ContentLength = 0
+            Success = $false
+        }
+    }
+}
+
+# 扫描进度
+$total = $scanPaths.Count
+$current = 0
+$foundCount = 0
+
+foreach ($path in $scanPaths) {
+    $current++
+    $percent = [math]::Round(($current / $total) * 100)
+    
+    # 显示进度
+    Write-Progress -Activity "扫描中" -Status "$percent% 完成" `
+        -PercentComplete $percent -CurrentOperation "测试: $path"
+    
+    $url = "${baseUrl}${path}"
+    $result = Test-Path -url $url
+    
+    if ($result.Success) {
+        $foundCount++
+        
+        # 根据状态码设置颜色
+        $color = switch ($result.StatusCode) {
+            {$_ -ge 200 -and $_ -lt 300} { "Green" }
+            {$_ -ge 300 -and $_ -lt 400} { "Yellow" }
+            {$_ -ge 400 -and $_ -lt 500} { "Red" }
+            {$_ -ge 500} { "Magenta" }
+            default { "Gray" }
+        }
+        
+        # 格式化输出
+        $status = $result.StatusCode
+        $size = if ($result.ContentLength -gt 0) { 
+            "($($result.ContentLength) bytes)" 
+        } else { "" }
+        
+        Write-Host "[$status] " -NoNewline -ForegroundColor $color
+        Write-Host $path -NoNewline -ForegroundColor White
+        Write-Host " $size" -ForegroundColor Gray
+    }
+}
+
+Write-Progress -Activity "扫描中" -Completed
+
+# 扫描结果汇总
+Write-Host "`n" + ("=" * 50) -ForegroundColor DarkGray
+Write-Host "扫描完成!" -ForegroundColor Cyan
+Write-Host "目标: $baseUrl" -ForegroundColor Gray
+Write-Host "总测试路径: $total" -ForegroundColor Gray
+Write-Host "发现路径: $foundCount" -ForegroundColor Green
+Write-Host "完成时间: $(Get-Date -Format 'HH:mm:ss')" -ForegroundColor Gray
+
+# 快速使用说明
+Write-Host "`n=== 快速使用 ===" -ForegroundColor Cyan
+Write-Host "1. 扫描单个目标: .\script.ps1 -Target 192.168.1.100"
+Write-Host "2. 使用HTTPS: .\script.ps1 -Target example.com -UseSSL"
+Write-Host "3. 自定义端口: .\script.ps1 -Target 192.168.1.100 -Port 8080"
+Write-Host "4. 使用自定义字典: .\script.ps1 -Target 192.168.1.100 -PathList mypaths.txt"
