@@ -1,0 +1,254 @@
+<#
+.SYNOPSIS
+    授权合规的 MS17-010 补丁状态检查工具
+    
+.DESCRIPTION
+    此脚本用于检查指定IP地址的Windows系统是否已安装MS17-010相关安全补丁。
+    仅限在拥有合法授权的环境中使用。
+    
+.PARAMETER ComputerName
+    要检查的目标计算机名称或IP地址
+    
+.PARAMETER Credential
+    用于远程连接的凭据（可选）
+    
+.EXAMPLE
+    .\Check-RemoteMS17010.ps1 -ComputerName "192.168.1.100"
+    
+.EXAMPLE
+    .\Check-RemoteMS17010.ps1 -ComputerName "server01" -Credential (Get-Credential)
+    
+.NOTES
+    作者: H3C AI助手
+    日期: 2026-07-29
+    版本: 1.0
+    免责声明: 仅限授权环境中使用
+#>
+
+param(
+    [Parameter(Mandatory=$true, HelpMessage="请输入目标计算机名称或IP地址")]
+    [string]$ComputerName,
+    
+    [Parameter(HelpMessage="请输入远程连接凭据")]
+    [System.Management.Automation.PSCredential]$Credential
+)
+
+# 显示免责声明
+Write-Host "`n=== H3C MS17-010 补丁状态检查工具 ===" -ForegroundColor Cyan
+Write-Host "注意: 此工具仅限在拥有合法授权的环境中使用" -ForegroundColor Yellow
+Write-Host "=======================================`n" -ForegroundColor Cyan
+
+# 定义MS17-010相关补丁列表
+$ms17010Patches = @{
+    "Windows 7/Server 2008 R2" = @("KB4012212", "KB4012215", "KB4015549")
+    "Windows 8.1/Server 2012 R2" = @("KB4012213", "KB4012216", "KB4015550")
+    "Windows 10 1507" = @("4012606")
+    "Windows 10 1511" = @("4013198")
+    "Windows 10 1607" = @("KB4013429", "KB4019472")
+    "Windows 10 1703" = @("KB4016871", "KB4022725")
+    "Monthly Rollup" = @("KB4016871", "KB4022715", "KB4025336", "KB4034664")
+}
+
+function Test-RemoteConnection {
+    <#
+    .SYNOPSIS
+        测试与远程计算机的连接
+    #>
+    param([string]$Target)
+    
+    Write-Host "正在测试与 $Target 的连接..." -ForegroundColor Gray
+    
+    # 测试网络连接
+    $pingResult = Test-Connection -ComputerName $Target -Count 2 -Quiet
+    if (-not $pingResult) {
+        Write-Host "❌ 无法连接到 $Target" -ForegroundColor Red
+        return $false
+    }
+    
+    # 测试WinRM连接
+    try {
+        $wsmanTest = Test-WSMan -ComputerName $Target -ErrorAction Stop
+        Write-Host "✅ WinRM连接正常" -ForegroundColor Green
+        return $true
+    }
+    catch {
+        Write-Host "⚠️  WinRM连接失败: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host "   请确保目标计算机已启用WinRM服务" -ForegroundColor Yellow
+        return $false
+    }
+}
+
+function Get-RemotePatchStatus {
+    <#
+    .SYNOPSIS
+        获取远程计算机的补丁状态
+    #>
+    param(
+        [string]$Computer,
+        [System.Management.Automation.PSCredential]$Creds
+    )
+    
+    $sessionParams = @{
+        ComputerName = $Computer
+        ErrorAction = 'Stop'
+    }
+    
+    if ($Creds) {
+        $sessionParams.Credential = $Creds
+    }
+    
+    try {
+        # 创建远程会话
+        $session = New-PSSession @sessionParams
+        
+        Write-Host "`n正在获取 $Computer 的系统信息..." -ForegroundColor Gray
+        
+        # 获取系统信息
+        $osInfo = Invoke-Command -Session $session -ScriptBlock {
+            Get-WmiObject -Class Win32_OperatingSystem
+        }
+        
+        Write-Host "操作系统: $($osInfo.Caption)" -ForegroundColor Yellow
+        Write-Host "版本: $($osInfo.Version)" -ForegroundColor Yellow
+        Write-Host "架构: $($osInfo.OSArchitecture)" -ForegroundColor Yellow
+        Write-Host "安装日期: $([Management.ManagementDateTimeConverter]::ToDateTime($osInfo.InstallDate))" -ForegroundColor Yellow
+        
+        # 获取已安装的补丁
+        Write-Host "`n正在检查已安装的更新..." -ForegroundColor Gray
+        
+        $installedPatches = Invoke-Command -Session $session -ScriptBlock {
+            Get-WmiObject -Class Win32_QuickFixEngineering | 
+            Where-Object { $_.HotFixID -match "^KB" } |
+            Select-Object HotFixID, InstalledOn, Description
+        }
+        
+        # 关闭会话
+        Remove-PSSession -Session $session
+        
+        return @{
+            OSInfo = $osInfo
+            Patches = $installedPatches
+        }
+        
+    }
+    catch {
+        Write-Host "❌ 远程操作失败: $($_.Exception.Message)" -ForegroundColor Red
+        return $null
+    }
+}
+
+function Analyze-PatchStatus {
+    <#
+    .SYNOPSIS
+        分析补丁状态
+    #>
+    param(
+        $RemoteData,
+        [string]$Computer
+    )
+    
+    if (-not $RemoteData) {
+        return
+    }
+    
+    Write-Host "`n=== MS17-010 补丁分析报告 ===" -ForegroundColor Cyan
+    Write-Host "目标: $Computer" -ForegroundColor Yellow
+    Write-Host "分析时间: $(Get-Date)" -ForegroundColor Yellow
+    Write-Host "`n"
+    
+    # 获取所有已安装的补丁ID
+    $installedPatchIDs = $RemoteData.Patches.HotFixID
+    
+    # 检查关键补丁
+    $missingPatches = @()
+    $installedCriticalPatches = @()
+    
+    # 根据操作系统版本检查相关补丁
+    $osVersion = $RemoteData.OSInfo.Version
+    $osCaption = $RemoteData.OSInfo.Caption
+    
+    Write-Host "操作系统检测: $osCaption" -ForegroundColor Cyan
+    
+    # 简单的版本匹配逻辑
+    if ($osCaption -match "Windows 7|Windows Server 2008 R2") {
+        $relevantPatches = $ms17010Patches["Windows 7/Server 2008 R2"]
+    }
+    elseif ($osCaption -match "Windows 8.1|Windows Server 2012 R2") {
+        $relevantPatches = $ms17010Patches["Windows 8.1/Server 2012 R2"]
+    }
+    elseif ($osVersion -like "10.0.10240*") { # Win10 1507
+        $relevantPatches = $ms17010Patches["Windows 10 1507"]
+    }
+    elseif ($osVersion -like "10.0.10586*") { # Win10 1511
+        $relevantPatches = $ms17010Patches["Windows 10 1511"]
+    }
+    elseif ($osVersion -like "10.0.14393*") { # Win10 1607
+        $relevantPatches = $ms17010Patches["Windows 10 1607"]
+    }
+    elseif ($osVersion -like "10.0.15063*") { # Win10 1703
+        $relevantPatches = $ms17010Patches["Windows 10 1703"]
+    }
+    else {
+        # 使用月度汇总补丁作为通用检查
+        $relevantPatches = $ms17010Patches["Monthly Rollup"]
+    }
+    
+    # 检查每个相关补丁
+    foreach ($patch in $relevantPatches) {
+        if ($installedPatchIDs -contains $patch) {
+            $installedCriticalPatches += $patch
+            Write-Host "  [✓] $patch 已安装" -ForegroundColor Green
+        }
+        else {
+            $missingPatches += $patch
+            Write-Host "  [×] $patch 未找到" -ForegroundColor Red
+        }
+    }
+    
+    # 生成总结报告
+    Write-Host "`n=== 总结 ===" -ForegroundColor Cyan
+    
+    if ($installedCriticalPatches.Count -gt 0) {
+        Write-Host "✅ 已安装 $($installedCriticalPatches.Count) 个关键补丁" -ForegroundColor Green
+    }
+    
+    if ($missingPatches.Count -gt 0) {
+        Write-Host "⚠️  发现 $($missingPatches.Count) 个缺失补丁" -ForegroundColor Yellow
+        Write-Host "`n建议操作:" -ForegroundColor Yellow
+        Write-Host "1. 立即运行 Windows Update" -ForegroundColor White
+        Write-Host "2. 安装最新的月度汇总补丁" -ForegroundColor White
+        Write-Host "3. 考虑禁用 SMBv1 协议" -ForegroundColor White
+    }
+    else {
+        Write-Host "✅ 系统已安装所有关键 MS17-010 补丁" -ForegroundColor Green
+    }
+    
+    # 显示所有已安装的补丁
+    Write-Host "`n=== 已安装的补丁 ($($installedPatchIDs.Count)个) ===" -ForegroundColor Cyan
+    $RemoteData.Patches | Select-Object -First 10 HotFixID, InstalledOn | 
+        Format-Table -AutoSize | Out-String | Write-Host
+    
+    if ($installedPatchIDs.Count -gt 10) {
+        Write-Host "... (仅显示前10个)" -ForegroundColor Gray
+    }
+}
+
+# 主执行流程
+try {
+    # 测试连接
+    $isConnected = Test-RemoteConnection -Target $ComputerName
+    
+    if ($isConnected) {
+        # 获取远程补丁状态
+        $remoteData = Get-RemotePatchStatus -Computer $ComputerName -Creds $Credential
+        
+        if ($remoteData) {
+            # 分析并显示结果
+            Analyze-PatchStatus -RemoteData $remoteData -Computer $ComputerName
+        }
+    }
+}
+catch {
+    Write-Host "❌ 脚本执行过程中出错: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "详细信息: $($_.ScriptStackTrace)" -ForegroundColor Gray
+}
